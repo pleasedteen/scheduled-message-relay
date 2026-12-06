@@ -1,0 +1,11 @@
+# 依赖（运行与测试均不需要安装；仅 typecheck 需要 devDependencies）
+node_modules/
+
+# SQLite 运行期辅助文件（data/broker.db 本身作为“自带数据”保留）
+data/*.db-wal
+data/*.db-shm
+
+# 日志与临时文件
+*.log
+npm-debug.log*
+.DS_Store

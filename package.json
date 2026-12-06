@@ -1,0 +1,32 @@
+{
+  "name": "exhibit-message-broker",
+  "version": "1.0.0",
+  "description": "本地消息代理：多控制台并发订阅，投递展馆屏幕刷新与设备校准通知（TypeScript + Node.js + SQLite）",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning src/cli.ts",
+    "seed": "node --disable-warning=ExperimentalWarning src/seed.ts",
+    "seed:reset": "node --disable-warning=ExperimentalWarning src/seed.ts --reset",
+    "demo:console": "node --disable-warning=ExperimentalWarning examples/console-demo.ts",
+    "demo:publish": "node --disable-warning=ExperimentalWarning examples/publish-demo.ts",
+    "test": "node --disable-warning=ExperimentalWarning --test --test-reporter=spec test/broker.test.ts test/http.test.ts",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "keywords": [
+    "message-broker",
+    "sqlite",
+    "typescript",
+    "exhibition",
+    "pub-sub",
+    "at-least-once"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}

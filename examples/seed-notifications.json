@@ -1,0 +1,59 @@
+{
+  "description": "展馆场景自带演示数据：屏幕刷新（screen-refresh）与设备校准（device-calibration）。delayMs 相对执行 npm run seed 的时刻计算，保证种子通知在灌入后短时间内依次生效。",
+  "defaultRetentionMs": 86400000,
+  "subscription": {
+    "id": "console-screen-01",
+    "name": "一号馆主屏控制台"
+  },
+  "notifications": [
+    {
+      "category": "screen-refresh",
+      "title": "一号馆主屏刷新：开展欢迎页",
+      "body": "请将一号馆入口主屏切换为 2026 冬季展欢迎页并核对播放列表。",
+      "delayMs": 2000,
+      "payload": { "hall": "A", "screenId": "A-ENTRANCE-MAIN", "playlist": "welcome-winter-2026", "durationSec": 30 }
+    },
+    {
+      "category": "device-calibration",
+      "title": "三号馆投影仪色彩校准",
+      "body": "三号馆主投影 PJ-3F-02 色温偏移，请在开馆前执行色彩与梯形校正。",
+      "delayMs": 6000,
+      "payload": { "deviceId": "PJ-3F-02", "hall": "C", "axes": ["color-temperature", "keystone"], "targetDeltaE": 2.0 }
+    },
+    {
+      "category": "screen-refresh",
+      "title": "二号馆互动屏内容刷新",
+      "body": "二号馆 4 台互动触控屏更新为展品详情页 v3，刷新后请确认触摸响应。",
+      "delayMs": 12000,
+      "payload": { "hall": "B", "screens": ["B-TOUCH-01", "B-TOUCH-02", "B-TOUCH-03", "B-TOUCH-04"], "contentVersion": "exhibit-v3" }
+    },
+    {
+      "category": "device-calibration",
+      "title": "一号馆拼接屏对齐校准",
+      "body": "一号馆 2x3 拼接屏出现接缝错位，需要重新做几何对齐。",
+      "delayMs": 20000,
+      "payload": { "deviceId": "WALL-A-2x3", "hall": "A", "grid": { "rows": 2, "cols": 3 }, "calibration": "geometry" }
+    },
+    {
+      "category": "screen-refresh",
+      "title": "全馆导览屏刷新：今日活动日程",
+      "body": "各馆导览屏刷新当日讲解与活动日程，注意 10:30 三号馆专场。",
+      "delayMs": 30000,
+      "payload": { "scope": "all-halls", "scheduleDate": "today", "highlight": "10:30 C-hall special tour" }
+    },
+    {
+      "category": "device-calibration",
+      "title": "四号馆传感器校准提醒",
+      "body": "四号馆人流与环境传感器周期校准到期，请安排巡检并回传校准结果。",
+      "delayMs": 45000,
+      "payload": { "deviceId": "SENS-D-ARRAY", "hall": "D", "sensors": ["people-count", "temperature", "humidity", "light"], "intervalDays": 30 }
+    },
+    {
+      "category": "screen-refresh",
+      "title": "闭馆前屏幕统一黑屏待机",
+      "body": "闭馆流程：所有展馆屏幕切换到待机黑屏，保留导览屏夜间低亮度模式。",
+      "delayMs": 60000,
+      "payload": { "scope": "all-halls", "mode": "standby-black", "exception": ["guide-night-low"] }
+    }
+  ]
+}
