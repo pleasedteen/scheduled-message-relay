@@ -1,5 +1,5 @@
 {
-  "description": "展馆场景自带演示数据：屏幕刷新（screen-refresh）与设备校准（device-calibration）。delayMs 相对执行 npm run seed 的时刻计算，保证种子通知在灌入后短时间内依次生效。",
+  "description": "展馆场景自带演示数据：屏幕刷新（screen-refresh）、设备校准（device-calibration）与一条有限场次等间隔校准预约。delayMs 相对执行 npm run seed 的时刻计算，保证种子通知在灌入后短时间内依次生效。",
   "defaultRetentionMs": 86400000,
   "subscription": {
     "id": "console-screen-01",
@@ -54,6 +54,17 @@
       "body": "闭馆流程：所有展馆屏幕切换到待机黑屏，保留导览屏夜间低亮度模式。",
       "delayMs": 60000,
       "payload": { "scope": "all-halls", "mode": "standby-black", "exception": ["guide-night-low"] }
+    }
+  ],
+  "schedules": [
+    {
+      "category": "device-calibration",
+      "title": "三号馆投影周期性色彩校准（等间隔 3 场）",
+      "body": "开馆前后对三号馆主投影 PJ-3F-02 做三次等间隔色彩与梯形校正，结果逐场回传。",
+      "delayMs": 90000,
+      "intervalMs": 30000,
+      "count": 3,
+      "payload": { "deviceId": "PJ-3F-02", "hall": "C", "axes": ["color-temperature", "keystone"], "recurring": true }
     }
   ]
 }

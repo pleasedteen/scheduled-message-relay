@@ -551,3 +551,405 @@ test('大规模过期未确认在一次续领中集合式登记缺口，随后�
   assert.equal(b.listGaps('gs').length, n);
   b.close();
 });
+
+// ====================== 等间隔预约（设备校准有限场次系列） ======================
+
+test('等间隔预约：首场必须未来；创建只占一个受理序号且不预展开任何场次', () => {
+  const h = openBroker('series-create');
+  const b = h.broker;
+  const c = h.clock;
+  c.set(1000);
+
+  assertBrokerCode(
+    () => b.createSchedule({ title: '无时间', intervalMs: 100, count: 3 }),
+    'VALIDATION',
+  );
+  assertBrokerCode(
+    () => b.createSchedule({ title: 'x', effectiveAt: 1000, intervalMs: 100, count: 3 }),
+    'PAST_TIME',
+  );
+  assertBrokerCode(
+    () => b.createSchedule({ title: 'x', delayMs: 100, intervalMs: 0, count: 3 }),
+    'VALIDATION',
+  );
+  assertBrokerCode(
+    () => b.createSchedule({ title: 'x', delayMs: 100, intervalMs: 100, count: 0 }),
+    'VALIDATION',
+  );
+  assertBrokerCode(
+    () => b.createSchedule({ title: 'x', delayMs: 100, intervalMs: 100, count: 1.5 }),
+    'VALIDATION',
+  );
+  assertBrokerCode(
+    () => b.createSchedule({ title: 'x', delayMs: 100, intervalMs: 100, count: 3, effectiveAt: 2000 }),
+    'VALIDATION',
+  );
+
+  const sch = b.createSchedule({
+    title: '投影周期校准',
+    category: 'device-calibration',
+    delayMs: 1000,
+    intervalMs: 500,
+    count: 4,
+    payload: { deviceId: 'PJ-1' },
+  });
+  assert.equal(sch.seq, 1); // 失败的创建全部回滚，未消耗序号
+  assert.equal(sch.firstEffectiveAt, 2000);
+  assert.equal(sch.totalCount, 4);
+  assert.equal(sch.remainingCount, 4);
+  assert.equal(sch.materializedCount, 0);
+  assert.equal(sch.nextDueAt, 2000);
+  assert.equal(sch.status, 'active');
+
+  // 到点前 messages 表里没有任何场次行（不预展开）。
+  const rawCount = Number(
+    (b.store.db.prepare(`SELECT COUNT(*) AS n FROM messages`).get() as { n: number | bigint }).n,
+  );
+  assert.equal(rawCount, 0);
+
+  // 后续单条发布继续使用全局受理计数器（序号不与场次冲突）。
+  c.set(1100);
+  const one = b.publish({ title: '单条', effectiveAt: 3000 });
+  assert.equal(one.seq, 2);
+  b.close();
+});
+
+test('等间隔预约：按生效时间逐场投递，独立确认与保留期，过期照常报缺口', () => {
+  const h = openBroker('series-delivery');
+  const b = h.broker;
+  const c = h.clock;
+  c.set(0);
+  b.ensureSubscription({ id: 'c' });
+
+  // 三场：1000 / 2000 / 3000，每场保留期 150ms。
+  const sch = b.createSchedule({
+    title: '校准',
+    category: 'device-calibration',
+    delayMs: 1000,
+    intervalMs: 1000,
+    count: 3,
+    retentionMs: 150,
+  });
+
+  c.set(999);
+  assert.deepEqual(b.claim('c', { limit: 10 }).messages, []);
+
+  c.set(1000);
+  const first = b.claim('c', { limit: 10 });
+  assert.deepEqual(first.messages.map((m) => m.occurrenceIndex), [0]);
+  assert.equal(first.messages[0].effectiveAt, 1000);
+  assert.equal(first.messages[0].seriesId, sch.id);
+  assert.equal(first.messages[0].retentionMs, 150);
+  assert.equal(first.messages[0].seq, sch.seq); // 场次沿用预约受理序号
+  // 第一场不确认，稍后过期成缺口；先确认一个不存在的场次 id 报 404 由既有测试覆盖。
+
+  c.set(2000);
+  const second = b.claim('c', { limit: 10 });
+  // 第一场已过保留期（1150 < 2000）：进入 gaps 且不再作为消息投递；第二场正常投递。
+  assert.deepEqual(second.gaps.map((g) => g.id), [`${sch.id}#occ-0`]);
+  assert.deepEqual(second.messages.map((m) => m.occurrenceIndex), [1]);
+  b.ack('c', second.messages[0].id); // 确认第二场
+
+  // 缺口只报一次。
+  const gapOnly = b.claim('c', { limit: 10 });
+  assert.deepEqual(gapOnly.gaps, []);
+  assert.deepEqual(gapOnly.messages, []);
+
+  c.set(3000);
+  const third = b.claim('c', { limit: 10 });
+  assert.deepEqual(third.gaps, []);
+  assert.deepEqual(third.messages.map((m) => m.occurrenceIndex), [2]);
+  b.ack('c', third.messages[0].id);
+
+  c.set(4000);
+  const empty = b.claim('c', { limit: 10 });
+  assert.deepEqual(empty.messages, []);
+  assert.deepEqual(empty.gaps, []);
+  assert.equal(b.listGaps('c').length, 1);
+  const done = b.getSchedule(sch.id)!;
+  assert.equal(done.status, 'completed');
+  assert.equal(done.materializedCount, 3);
+  assert.equal(done.remainingCount, 0);
+  assert.equal(done.nextDueAt, null);
+  // 全部场次到点后取消同样锁定（重复取消幂等只针对已 cancelled 的预约）。
+  assertBrokerCode(() => b.cancelSchedule(sch.id), 'SCHEDULE_LOCKED');
+  assertBrokerCode(() => b.adjustSchedule(sch.id, { intervalMs: 1 }), 'SCHEDULE_LOCKED');
+  b.close();
+});
+
+test('等间隔预约：与单条通知按生效时间合并，同刻按原发布受理顺序，调整后也一样', () => {
+  const h = openBroker('series-merge');
+  const b = h.broker;
+  const c = h.clock;
+  c.set(0);
+  b.ensureSubscription({ id: 'c' }); // 开通占用 seq=1
+
+  // 预约 seq=2，首场 1000、间隔 1000、共 3 场 → 1000/2000/3000。
+  const sch = b.createSchedule({ title: 'S', delayMs: 1000, intervalMs: 1000, count: 3 });
+  assert.equal(sch.seq, 2);
+
+  // 单条 seq=3 也在 1000 到点：同刻序号更大，应排在预约首场之后。
+  const at1000 = b.publish({ title: 'M1000', effectiveAt: 1000 });
+  assert.equal(at1000.seq, 3);
+  // 单条 seq=4 在 2000 到点：同刻排在预约第二场（seq=2）之后。
+  const at2000 = b.publish({ title: 'M2000', effectiveAt: 2000 });
+  assert.equal(at2000.seq, 4);
+
+  c.set(3000);
+  const flow = b.claim('c', { limit: 50 }).messages;
+  assert.deepEqual(
+    flow.map((m) => [m.effectiveAt, m.seq, m.occurrenceIndex]),
+    [
+      [1000, 2, 0],
+      [1000, 3, null],
+      [2000, 2, 1],
+      [2000, 4, null],
+      [3000, 2, 2],
+    ],
+  );
+
+  // 调整后（全部未到点的新预约）：同刻顺序仍只看原发布受理序号。
+  const h2 = openBroker('series-merge-adjust');
+  h2.clock.set(0);
+  h2.broker.ensureSubscription({ id: 'c' });
+  const sch2 = h2.broker.createSchedule({ title: 'S2', delayMs: 5000, intervalMs: 1000, count: 2 });
+  h2.clock.set(100);
+  const later = h2.broker.publish({ title: 'later-single', effectiveAt: 9000 });
+  h2.clock.set(200);
+  // 把预约调整到首场 9000、间隔 2000（seq 不变）。
+  h2.broker.adjustSchedule(sch2.id, { effectiveAt: 9000, intervalMs: 2000 });
+  h2.clock.set(9000);
+  const merged = h2.broker.claim('c', { limit: 10 }).messages;
+  assert.deepEqual(
+    merged.map((m) => [m.effectiveAt, m.seq]),
+    [
+      [9000, sch2.seq], // 预约首场（受理更早）
+      [9000, later.seq],
+    ],
+  );
+  for (const m of merged) h2.broker.ack('c', m.id);
+  h2.clock.set(11_000);
+  assert.deepEqual(
+    h2.broker.claim('c', { limit: 10 }).messages.map((m) => [m.effectiveAt, m.occurrenceIndex]),
+    [[11_000, 1]],
+  );
+  h2.broker.close();
+  b.close();
+});
+
+test('等间隔预约：未到点可改首场和间隔（剩余次数照旧）或全部取消；到点即锁定', () => {
+  const h = openBroker('series-adjust');
+  const b = h.broker;
+  const c = h.clock;
+  c.set(0);
+
+  const sch = b.createSchedule({ title: '校准', delayMs: 1000, intervalMs: 500, count: 4 });
+  assert.deepEqual([sch.firstEffectiveAt, sch.intervalMs, sch.totalCount], [1000, 500, 4]);
+
+  // 只改间隔
+  c.set(100);
+  const v1 = b.adjustSchedule(sch.id, { intervalMs: 700 });
+  assert.equal(v1.intervalMs, 700);
+  assert.equal(v1.firstEffectiveAt, 1000);
+  assert.equal(v1.totalCount, 4); // 剩余次数照旧
+  assert.equal(v1.adjustCount, 1);
+
+  // 只改首场（延迟形式）
+  const v2 = b.adjustSchedule(sch.id, { delayMs: 2000 });
+  assert.equal(v2.firstEffectiveAt, 2100);
+  assert.equal(v2.intervalMs, 700);
+  assert.equal(v2.remainingCount, 4);
+  assert.equal(v2.nextDueAt, 2100);
+
+  // 空调整 / 目标过去 / 非法间隔
+  assertBrokerCode(() => b.adjustSchedule(sch.id, {}), 'VALIDATION');
+  assertBrokerCode(() => b.adjustSchedule(sch.id, { effectiveAt: 50 }), 'PAST_TIME');
+  assertBrokerCode(() => b.adjustSchedule(sch.id, { intervalMs: -1 }), 'VALIDATION');
+
+  // 调整后场次按新参数排布：2100 / 2800 / 3500 / 4200
+  b.ensureSubscription({ id: 'c' });
+  c.set(2800);
+  assert.deepEqual(
+    b.claim('c', { limit: 10 }).messages.map((m) => [m.effectiveAt, m.occurrenceIndex]),
+    [
+      [2100, 0],
+      [2800, 1],
+    ],
+  );
+
+  // 首场已到点 → 调整与取消都锁定（即使一场都没被领取）。
+  assertBrokerCode(() => b.adjustSchedule(sch.id, { intervalMs: 1 }), 'SCHEDULE_LOCKED');
+  assertBrokerCode(() => b.cancelSchedule(sch.id), 'SCHEDULE_LOCKED');
+
+  // 场次不能走单条通知的改期 / 取消接口，必须通过所属预约管理。
+  const occRows = b.store.db
+    .prepare(`SELECT id FROM messages WHERE series_id = ? ORDER BY occurrence_index LIMIT 1`)
+    .all(sch.id) as Array<{ id: string }>;
+  assert.equal(occRows.length, 1);
+  assertBrokerCode(() => b.reschedule(occRows[0].id, { delayMs: 100 }), 'VALIDATION');
+  assertBrokerCode(() => b.cancel(occRows[0].id), 'VALIDATION');
+
+  // 另一个全程未到点的预约可以全部取消，取消后不再产生任何场次。
+  const doomed = b.createSchedule({ title: '将取消', delayMs: 9000, intervalMs: 1000, count: 3 });
+  c.set(3000);
+  const cancelled = b.cancelSchedule(doomed.id);
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(b.cancelSchedule(doomed.id).status, 'cancelled'); // 幂等
+  assertBrokerCode(() => b.adjustSchedule(doomed.id, { intervalMs: 1 }), 'CANCELLED');
+  c.set(20_000);
+  const later = b.claim('c', { limit: 50 });
+  assert.ok(!later.messages.some((m) => m.seriesId === doomed.id));
+  assert.equal(b.getSchedule(doomed.id)!.remainingCount, 0);
+  b.close();
+});
+
+test('等间隔预约：订阅开通边界对场次同样生效，各订阅独立确认互不影响', () => {
+  const h = openBroker('series-boundary');
+  const b = h.broker;
+  const c = h.clock;
+
+  c.set(0);
+  // 预约受理 seq=1，场次在 1000/2000/3000。
+  const sch = b.createSchedule({ title: 'S', delayMs: 1000, intervalMs: 1000, count: 3 });
+
+  // 订阅 A 在首场之前开通：三场都可见。
+  c.set(500);
+  b.ensureSubscription({ id: 'A' });
+
+  // 订阅 B 在 t=2000 开通：首场（1000）归历史，只能看到第二、三场。
+  c.set(2000);
+  b.ensureSubscription({ id: 'B' });
+
+  c.set(3000);
+  const aFlow = b.claim('A', { limit: 10 }).messages;
+  assert.deepEqual(aFlow.map((m) => m.occurrenceIndex), [0, 1, 2]);
+  const bFlow = b.claim('B', { limit: 10 }).messages;
+  // B 在 t=2000 开通：第一场 (2000? 不，首场为 1000) 早已是历史；
+  // 第二场生效时刻恰好 2000 但预约受理序号早于开通序号，同刻也归历史，故只收到第三场。
+  assert.deepEqual(bFlow.map((m) => m.occurrenceIndex), [2]);
+
+  // A 确认全部，B 不受影响。
+  for (const m of aFlow) b.ack('A', m.id);
+  assert.deepEqual(b.claim('A', { limit: 10 }).messages, []);
+  assert.deepEqual(
+    b.claim('B', { limit: 10 }).messages.map((m) => m.occurrenceIndex),
+    [2],
+  );
+
+  // 精确同刻划界：t=5999 受理预约（首场 6000，受理序号较早）；t=6000 开通订阅 D，
+  // 边界时刻与首场相同但受理序号更大 → 首场按受理顺序归历史，D 只收到第二场。
+  c.set(5999);
+  const edge2 = b.createSchedule({ title: 'edge2', delayMs: 1, intervalMs: 1000, count: 2 });
+  c.set(6000);
+  b.ensureSubscription({ id: 'D' });
+  c.set(7000);
+  const dFlow = b.claim('D', { limit: 10 }).messages;
+  assert.deepEqual(dFlow.map((m) => [m.seriesId, m.occurrenceIndex]), [
+    [edge2.id, 1], // 首场 (6000, edge2.seq) 同刻但受理更早 → 归历史
+  ]);
+  b.close();
+});
+
+test('等间隔预约：同库重启后调整与确认仍有效，停机跨过生效点也能续领', () => {
+  const dbPath = path.join(dir, 'series-restart.db');
+
+  const c1 = new FakeClock(0);
+  const b1 = new Broker({ dbPath, clock: c1, retentionMs: RETENTION_FOREVER });
+  b1.ensureSubscription({ id: 'console' });
+  // 场次原计划 1000/2000/3000/4000。
+  const sch = b1.createSchedule({ title: '重启校准', delayMs: 1000, intervalMs: 1000, count: 4 });
+  c1.set(500);
+  // 首场未到点时调整：首场 2500、间隔 500 → 2500/3000/3500/4000，剩余 4 场。
+  b1.adjustSchedule(sch.id, { effectiveAt: 2500, intervalMs: 500 });
+
+  // 停机前只物化并确认第一场。
+  c1.set(2500);
+  const before = b1.claim('console', { limit: 10 });
+  assert.deepEqual(before.messages.map((m) => m.occurrenceIndex), [0]);
+  b1.ack('console', before.messages[0].id);
+  b1.close();
+
+  // 停机跨过剩余三个生效点（3000/3500/4000），重启时已是 t=10000。
+  const b2 = new Broker({ dbPath, clock: new FakeClock(10_000), retentionMs: RETENTION_FOREVER });
+  try {
+    const view = b2.getSchedule(sch.id)!;
+    assert.equal(view.firstEffectiveAt, 2500);
+    assert.equal(view.intervalMs, 500);
+    assert.equal(view.adjustCount, 1);
+    // 重启无扫描：completed 标记在首次领取物化时才落盘；剩余场次按时钟即时计算为 0。
+    assert.equal(view.remainingCount, 0);
+    assert.equal(view.materializedCount, 4);
+    assert.equal(view.nextDueAt, null);
+
+    const resumed = b2.claim('console', { limit: 50 });
+    assert.equal(b2.getSchedule(sch.id)!.status, 'completed'); // 领取后收尾
+    // 第一场已确认不再投递；停机期间到点的三场续领齐全且按序。
+    assert.deepEqual(resumed.messages.map((m) => m.occurrenceIndex), [1, 2, 3]);
+    assert.deepEqual(
+      resumed.messages.map((m) => m.effectiveAt),
+      [3000, 3500, 4000],
+    );
+    assert.ok(resumed.messages.every((m) => m.seriesId === sch.id));
+
+    // 重启后的确认同样持久。
+    for (const m of resumed.messages) b2.ack('console', m.id);
+    assert.deepEqual(b2.claim('console', { limit: 50 }).messages, []);
+
+    // 重启后新预约的受理序号在旧计数器之后继续递增。
+    const fresh = b2.createSchedule({ title: '重启后预约', delayMs: 100, intervalMs: 100, count: 2 });
+    assert.ok(fresh.seq > sch.seq);
+  } finally {
+    b2.close();
+  }
+});
+
+test('等间隔预约：创建/调整/取消与重启的前台开销不随场次增长，首批限量不展开全部未过期场次', () => {
+  const dbPath = path.join(dir, 'series-perf.db');
+  const n = Number(process.env.EB_SERIES_N ?? 2000);
+
+  const c1 = new FakeClock(0);
+  const b1 = new Broker({ dbPath, clock: c1, retentionMs: RETENTION_FOREVER });
+  b1.ensureSubscription({ id: 'old' });
+  // 单条预约携带 n 个场次，但创建只写一行 schedules。
+  const t0 = performance.now();
+  const big = b1.createSchedule({ title: 'big', delayMs: 1000, intervalMs: 10, count: n });
+  const createMs = performance.now() - t0;
+  assert.equal(
+    Number((b1.store.db.prepare(`SELECT COUNT(*) AS n FROM messages`).get() as { n: number | bigint }).n),
+    0,
+    '创建时不得预物化任何场次',
+  );
+
+  const t1 = performance.now();
+  b1.adjustSchedule(big.id, { effectiveAt: 5000, intervalMs: 20 });
+  const adjustMs = performance.now() - t1;
+  const t2 = performance.now();
+  b1.cancelSchedule(
+    b1.createSchedule({ title: 'other', delayMs: 9000, intervalMs: 100, count: n }).id,
+  );
+  const cancelMs = performance.now() - t2;
+  b1.close();
+
+  // 重启打开库：无启动扫描、无场次展开。
+  const openStart = performance.now();
+  const b2 = new Broker({ dbPath, clock: new FakeClock(100_000), retentionMs: RETENTION_FOREVER });
+  const openMs = performance.now() - openStart;
+
+  // 首批限量领取：只返回 limit 条；物化行数受“到点场次”约束而非全部未过期场次。
+  const claimStart = performance.now();
+  const first = b2.claim('old', { limit: 5 });
+  const claimMs = performance.now() - claimStart;
+  assert.equal(first.messages.length, 5);
+  assert.deepEqual(first.messages.map((m) => m.occurrenceIndex), [0, 1, 2, 3, 4]);
+
+  console.log(
+    `[series-perf] N=${n} 创建=${createMs.toFixed(2)}ms 调整=${adjustMs.toFixed(2)}ms ` +
+      `取消=${cancelMs.toFixed(2)}ms 重启打开=${openMs.toFixed(2)}ms 首批claim5=${claimMs.toFixed(2)}ms`,
+  );
+  assert.ok(createMs < 500, `创建开销随场次增长? ${createMs}ms`);
+  assert.ok(adjustMs < 500, `调整开销随场次增长? ${adjustMs}ms`);
+  assert.ok(cancelMs < 500, `取消开销随场次增长? ${cancelMs}ms`);
+  assert.ok(openMs < 3000, `重启打开过慢? ${openMs}ms`);
+  assert.ok(claimMs < 1000, `首批领取过慢? ${claimMs}ms`);
+  b2.close();
+});

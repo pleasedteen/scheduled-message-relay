@@ -23,7 +23,11 @@ export type NotificationCategory =
 /** 持久化的通知记录（camelCase，对应 messages 表一行）。 */
 export interface MessageRecord {
   id: string;
-  /** 原发布受理顺序（全局受理序号），改期不变。 */
+  /**
+   * 原发布受理顺序（全局受理序号），改期不变。
+   * 等间隔预约（schedule）的每个场次共用所属预约的受理序号，
+   * 因此同刻排序仍按“原发布受理顺序”。
+   */
   seq: number;
   kind: MessageKind;
   category: string;
@@ -42,6 +46,44 @@ export interface MessageRecord {
   /** 累计改期次数。 */
   rescheduleCount: number;
   updatedAt: number;
+  /** 若为等间隔预约的场次：所属预约 ID；独立通知为 null。 */
+  seriesId: string | null;
+  /** 若为等间隔预约的场次：场次下标（从 0 起）；独立通知为 null。 */
+  occurrenceIndex: number | null;
+}
+
+/** 等间隔预约（有限场次系列）的状态。 */
+export type ScheduleStatus = 'active' | 'cancelled' | 'completed';
+
+/** 持久化的等间隔预约记录（对应 schedules 表一行，代表有限个等间隔场次）。 */
+export interface ScheduleRecord {
+  id: string;
+  /** 预约受理序号（全局受理计数器分配），调整不变，是同刻场次的并列排序键。 */
+  seq: number;
+  category: string;
+  title: string;
+  body: string;
+  payload: unknown;
+  /** 预约受理时刻（代理时钟，epoch 毫秒）。 */
+  acceptedAt: number;
+  /** 当前首场生效时刻（调整首场后改变）。 */
+  firstEffectiveAt: number;
+  /** 当前等间隔毫秒数（调整间隔后改变）。 */
+  intervalMs: number;
+  /** 总场次数（受理后固定，剩余次数照旧）。 */
+  totalCount: number;
+  retentionMs: number;
+  status: ScheduleStatus;
+  cancelledAt: number | null;
+  /** 累计调整次数。 */
+  adjustCount: number;
+  updatedAt: number;
+  /** 已经到点并物化为通知的场次数。 */
+  materializedCount: number;
+  /** 尚未到点的剩余场次数。 */
+  remainingCount: number;
+  /** 下一个到点场次的生效时刻；全部到点或已取消时为 null。 */
+  nextDueAt: number | null;
 }
 
 /** 订阅记录（对应 subscriptions 表一行）。 */
@@ -93,6 +135,31 @@ export interface PublishInput extends TimeSpec {
 
 export interface RescheduleInput extends TimeSpec {}
 
+/**
+ * 创建等间隔预约：有限场次、等间隔。
+ * 首场必须严格晚于代理当前时刻（effectiveAt / delayMs 二选一，必填其一）。
+ */
+export interface CreateScheduleInput extends TimeSpec {
+  title: string;
+  body?: string;
+  category?: string;
+  payload?: unknown;
+  /** 相邻两场之间的间隔毫秒数，必须为正。 */
+  intervalMs: number;
+  /** 总场次数（有限），必须为 >=1 的整数。 */
+  count: number;
+  /** 每场的保留期；缺省使用代理默认保留期。 */
+  retentionMs?: number;
+}
+
+/**
+ * 调整尚未到点的等间隔预约：只改首场与间隔，剩余次数照旧。
+ * 至少提供一个字段；时间字段二选一。
+ */
+export interface AdjustScheduleInput extends TimeSpec {
+  intervalMs?: number;
+}
+
 export interface EnsureSubscriptionInput {
   /** 控制台稳定 ID；不传则由代理生成。重复开通同一 ID 返回原订阅（边界不变）。 */
   id?: string;
@@ -129,6 +196,7 @@ export type ErrorCode =
   | 'PAST_TIME'
   | 'DUE_LOCKED'
   | 'CANCELLED'
+  | 'SCHEDULE_LOCKED'
   | 'CONFLICT';
 
 /** 业务错误：携带稳定错误码与建议 HTTP 状态码。 */
@@ -150,6 +218,7 @@ export class BrokerError extends Error {
       case 'CONFLICT':
       case 'DUE_LOCKED':
       case 'CANCELLED':
+      case 'SCHEDULE_LOCKED':
         return 409;
       case 'VALIDATION':
       case 'PAST_TIME':

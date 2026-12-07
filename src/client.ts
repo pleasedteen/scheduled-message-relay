@@ -4,12 +4,15 @@
  */
 import type {
   AckResult,
+  AdjustScheduleInput,
   ClaimResult,
+  CreateScheduleInput,
   EnsureSubscriptionInput,
   GapRecord,
   MessageRecord,
   PublishInput,
   RescheduleInput,
+  ScheduleRecord,
   SubscriptionRecord,
   SubscriptionStats,
 } from './types.ts';
@@ -100,6 +103,30 @@ export class BrokerClient {
 
   cancel(id: string): Promise<MessageRecord> {
     return this.request('POST', `/messages/${encodeURIComponent(id)}/cancel`);
+  }
+
+  createSchedule(input: CreateScheduleInput): Promise<ScheduleRecord> {
+    return this.request('POST', '/schedules', input);
+  }
+
+  listSchedules(params: { status?: string; limit?: number } = {}): Promise<ListEnvelope<ScheduleRecord>> {
+    const q = new URLSearchParams();
+    if (params.status) q.set('status', params.status);
+    if (params.limit !== undefined) q.set('limit', String(params.limit));
+    const suffix = q.toString() ? `?${q.toString()}` : '';
+    return this.request('GET', `/schedules${suffix}`);
+  }
+
+  getSchedule(id: string): Promise<ScheduleRecord> {
+    return this.request('GET', `/schedules/${encodeURIComponent(id)}`);
+  }
+
+  adjustSchedule(id: string, spec: AdjustScheduleInput): Promise<ScheduleRecord> {
+    return this.request('POST', `/schedules/${encodeURIComponent(id)}/adjust`, spec);
+  }
+
+  cancelSchedule(id: string): Promise<ScheduleRecord> {
+    return this.request('POST', `/schedules/${encodeURIComponent(id)}/cancel`);
   }
 
   ensureSubscription(input: EnsureSubscriptionInput = {}): Promise<{ subscription: SubscriptionRecord; created: boolean }> {

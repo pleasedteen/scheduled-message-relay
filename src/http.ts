@@ -30,12 +30,15 @@ import { Broker } from './broker.ts';
 import { BrokerError } from './types.ts';
 import type {
   AckResult,
+  AdjustScheduleInput,
   ClaimResult,
+  CreateScheduleInput,
   EnsureSubscriptionInput,
   GapRecord,
   MessageRecord,
   PublishInput,
   RescheduleInput,
+  ScheduleRecord,
   SubscriptionRecord,
   SubscriptionStats,
 } from './types.ts';
@@ -150,6 +153,11 @@ async function handleRoute(ctx: RouteContext): Promise<void> {
         'GET  /messages/:id',
         'POST /messages/:id/reschedule',
         'POST /messages/:id/cancel',
+        'POST /schedules',
+        'GET  /schedules',
+        'GET  /schedules/:id',
+        'POST /schedules/:id/adjust',
+        'POST /schedules/:id/cancel',
         'POST /subscriptions',
         'PUT  /subscriptions/:id',
         'GET  /subscriptions',
@@ -217,6 +225,50 @@ async function handleRoute(ctx: RouteContext): Promise<void> {
 
     if (parts.length === 3 && parts[2] === 'cancel' && method === 'POST') {
       const updated = broker.cancel(messageId);
+      sendJson(res, 200, updated);
+      return;
+    }
+  }
+
+  // ------------------------------------------------------ 等间隔预约（系列）
+  if (p0 === 'schedules') {
+    if (parts.length === 1 && method === 'POST') {
+      const body = await readJsonBody(req);
+      const schedule = broker.createSchedule(body as unknown as CreateScheduleInput);
+      sendJson(res, 201, schedule satisfies ScheduleRecord);
+      return;
+    }
+
+    if (parts.length === 1 && method === 'GET') {
+      const limitRaw = query.get('limit');
+      const items = broker.listSchedules({
+        status: query.get('status') ?? undefined,
+        limit: limitRaw !== null ? Number(limitRaw) : undefined,
+      });
+      sendJson(res, 200, { items, count: items.length });
+      return;
+    }
+
+    const scheduleId = parts[1];
+    if (parts.length === 2 && method === 'GET') {
+      const schedule = broker.getSchedule(scheduleId);
+      if (!schedule) {
+        sendError(res, 404, 'NOT_FOUND', `等间隔预约不存在: ${scheduleId}`);
+        return;
+      }
+      sendJson(res, 200, schedule);
+      return;
+    }
+
+    if (parts.length === 3 && parts[2] === 'adjust' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const updated = broker.adjustSchedule(scheduleId, body as unknown as AdjustScheduleInput);
+      sendJson(res, 200, updated);
+      return;
+    }
+
+    if (parts.length === 3 && parts[2] === 'cancel' && method === 'POST') {
+      const updated = broker.cancelSchedule(scheduleId);
       sendJson(res, 200, updated);
       return;
     }

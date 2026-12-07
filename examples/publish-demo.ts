@@ -40,11 +40,28 @@ async function main(): Promise<void> {
   });
   console.log(`已预约通知(+10s): seq=${scheduled2.seq} effectiveAt=${scheduled2.effectiveAt} id=${scheduled2.id}`);
 
+  // 等间隔预约：一次预约 3 场校准，首场 15s 后、之后每 10s 一场（仅写一行，领取时才展开场次）。
+  const series = await client.createSchedule({
+    category: 'device-calibration',
+    title: '演示：投影等间隔校准（3 场）',
+    delayMs: 15_000,
+    intervalMs: 10_000,
+    count: 3,
+    payload: { deviceId: 'PJ-DEMO', axes: ['color-temperature', 'keystone'], source: 'publish-demo' },
+  });
+  console.log(
+    `已创建等间隔预约: seq=${series.seq} 首场=${series.firstEffectiveAt} 间隔=${series.intervalMs}ms ` +
+      `场次=${series.totalCount} id=${series.id}`,
+  );
+
   console.log('------------------------------------------------------------');
   console.log('发布完成。请运行 npm run demo:console 查看领取与逐条确认。');
   console.log(`也可尝试取消 / 改期（到点前有效）：`);
   console.log(`  curl -X POST ${url}/messages/${scheduled1.id}/cancel`);
   console.log(`  curl -X POST ${url}/messages/${scheduled2.id}/reschedule -H 'content-type: application/json' -d '{"delayMs":20000}'`);
+  console.log(`等间隔预约在首场到点前可调整首场/间隔或全部取消：`);
+  console.log(`  curl -X POST ${url}/schedules/${series.id}/adjust -H 'content-type: application/json' -d '{"delayMs":20000,"intervalMs":15000}'`);
+  console.log(`  curl -X POST ${url}/schedules/${series.id}/cancel`);
 }
 
 main().catch((err) => {

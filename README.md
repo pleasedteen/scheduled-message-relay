@@ -8,7 +8,7 @@
 
 技术栈刻意保持极简：**零运行时第三方依赖**——HTTP 用 Node 内置 `node:http`，
 持久化用 Node 22 内置的 `node:sqlite`（SQLite），TypeScript 源码由 Node 原生类型擦除直接运行，
-测试用内置 `node:test`。一条命令 `npm test` 在本机约 **6 秒**跑完 17 个测试（要求预算 80 秒）。
+测试用内置 `node:test`。一条命令 `npm test` 在本机约 **10 秒**跑完 26 个测试（要求预算 80 秒）。
 
 ---
 
@@ -26,6 +26,7 @@
 | 保留期自生效时起算，期满停止投递 | 每条通知带 `retention_ms`（发布时可覆盖，默认 24h）；可投递条件 `now < effective_at + retention_ms` |
 | 续领时未确认通知已过期：先报告缺口，再继续投递保留期内通知 | `claim` 在同一事务内先集合式选出过期未确认者、写入 `gap_reports` 并作为响应 `gaps` 返回（按序），再返回 `messages`；缺口每订阅每通知只报告一次且持久化；`GET /subscriptions/:id/gaps` 可查历史 |
 | 停机期间大量预约到点，重启后仍能快速受理新发布与订阅开通，前台开销不随积压逐条增长 | **没有定时器、没有启动扫描、没有到点状态翻转**；“是否到点/过期”是领取时的索引范围条件。发布=1 条序号更新+1 条插入；开通=1 条序号更新+1 条订阅插入。实测 3000 条到点积压下：重启打开库 0.8ms、发布 max ≈1ms、开通 max ≈0.1ms、首批 5 条领取 ≈2ms（见测试输出 `[perf-backlog]`） |
+| 设备校准一次预约有限次等间隔通知；首场必须未来；未到点可改首场/间隔（剩余次数照旧）或全取消，到点即锁；每场独立可见范围/确认/保留期并与单条通知同序合并 | `schedules` 表一行紧凑表示整组场次（`POST /schedules` 等，见 §4.7）；`Broker.createSchedule/adjustSchedule/cancelSchedule`。场次不预展开，仅在 `claim` 内用递归 CTE 懒物化已到点场次（`[series-perf]`：2 万场次下创建/调整/取消 <0.1ms、重启打开 ≈1.4ms、首批 5 条 ≈18ms）；场次沿用预约 `seq`，同刻按原受理顺序合并 |
 | SQLite 或本地文件持久化；交付启动与接口说明、自带数据、本地测试；一条命令 80 秒内跑完并输出可读结果 | SQLite 文件 `data/broker.db`；`examples/seed-notifications.json` + `npm run seed` 自带展馆数据；`npm test` 输出 spec 结果与性能行，约 6s |
 
 ---
@@ -40,7 +41,7 @@
 
 ```bash
 node -v          # 期望 v22.5+（实测 v22.23.4）
-npm test         # 一条命令：编译？不需要。直接跑 17 个测试并输出可读结果，约 6 秒
+npm test         # 一条命令：编译？不需要。直接跑 26 个测试并输出可读结果，约 10 秒
 ```
 
 `npm test` 等价于：
@@ -134,10 +135,11 @@ npm run demo:publish
 | code | HTTP | 含义 |
 | --- | --- | --- |
 | `VALIDATION` | 400 | 请求参数非法（空标题、时间格式错、limit 非法、JSON 解析失败等） |
-| `PAST_TIME` | 400 | 预约 / 改期目标时刻不严格晚于代理当前时刻 |
-| `NOT_FOUND` | 404 | 通知或订阅不存在 / 路由不存在 |
-| `DUE_LOCKED` | 409 | 通知已到点，不可取消 / 改期 |
-| `CANCELLED` | 409 | 通知已取消，不可改期 |
+| `PAST_TIME` | 400 | 预约 / 改期 / 系列首场目标时刻不严格晚于代理当前时刻 |
+| `NOT_FOUND` | 404 | 通知、等间隔预约或订阅不存在 / 路由不存在 |
+| `DUE_LOCKED` | 409 | 单条通知已到点，不可取消 / 改期 |
+| `CANCELLED` | 409 | 通知 / 等间隔预约已取消，不可改期 / 调整 |
+| `SCHEDULE_LOCKED` | 409 | 等间隔预约首场已到点（或全部场次已到点），不可调整 / 取消 |
 
 ### 4.1 基础端点
 
@@ -280,7 +282,7 @@ curl -X POST http://127.0.0.1:8787/subscriptions/console-screen-01/ack \
 
 缺口历史：`GET /subscriptions/:id/gaps` → `{ items: GapRecord[], count }`。
 
-### 4.6 TypeScript 客户端
+### 4.6 TypeScript 客户端（`BrokerClient`）
 
 `src/client.ts` 提供 `BrokerClient`（`fetch` 封装），示例与测试均在使用：
 
@@ -303,7 +305,76 @@ while (true) {
 
 也可以用任意语言的 HTTP 客户端接入（Python `requests`、curl 等）。
 
----
+### 4.7 设备校准：有限场次等间隔预约（系列）
+
+设备校准常需要“一次预约、按固定间隔重复有限次”。代理把整组场次建模为**一个等间隔预约
+（schedule）**：创建时只持久化一行，场次在领取时才懒物化，因此创建 / 调整 / 取消 / 重启的
+前台开销都与场次数无关。
+
+`POST /schedules`
+
+```jsonc
+{
+  "title": "三号馆投影周期校准",          // 必填，≤500 字
+  "category": "device-calibration",       // 可选，默认 general
+  "body": "可选正文",
+  "payload": { "deviceId": "PJ-3F-02" },  // 任意 JSON，每场原样回传
+  "delayMs": 60_000,                      // 首场：effectiveAt / delayMs 二选一，必填，必须严格晚于代理当前
+  "intervalMs": 30_000,                   // 必填，相邻两场间隔（正毫秒）
+  "count": 4,                             // 必填，总场次数（1–50000 的有限整数）
+  "retentionMs": 3_600_000                // 可选，每场各自的保留期；缺省用代理默认值
+}
+```
+
+场次生效时刻为 `firstEffectiveAt + k * intervalMs`（`k = 0 … count-1`）。成功返回
+`201` 与预约对象（注意只占**一个**全局受理序号 `seq`）：
+
+```json
+{
+  "id": "sch_8f1c…",
+  "seq": 12,
+  "title": "…",
+  "acceptedAt": 1796600041572,
+  "firstEffectiveAt": 1796600101572,
+  "intervalMs": 30000,
+  "totalCount": 4,
+  "retentionMs": 3600000,
+  "status": "active",
+  "cancelledAt": null,
+  "adjustCount": 0,
+  "materializedCount": 0,
+  "remainingCount": 4,
+  "nextDueAt": 1796600101572
+}
+```
+
+其余系列端点：
+
+| 方法 路径 | 说明 |
+| --- | --- |
+| `GET /schedules?status=active&limit=100` | 预约列表（按 `seq DESC`） |
+| `GET /schedules/:id` | 预约详情（含 `materializedCount` / `remainingCount` / `nextDueAt`） |
+| `POST /schedules/:id/adjust` | 未到点调整：`{ effectiveAt? \| delayMs?, intervalMs? }`，至少给一个；**只改首场与间隔，剩余次数照旧** |
+| `POST /schedules/:id/cancel` | 未到点全部取消；重复取消幂等 |
+
+规则（与单条通知共用同一套时间 / 顺序 / 保留期语义）：
+
+1. **首场必须严格晚于代理当前时刻**，否则 `400 PAST_TIME`；`intervalMs` 必须为正、
+   `count` 必须为有限正整数，否则 `400 VALIDATION`。
+2. **未到点可调整、可全部取消**：代理时钟 `now < firstEffectiveAt` 才允许。调整只改首场与
+   间隔，`totalCount` 不变（剩余次数照旧），`seq` 也不变。
+3. **首场到点即锁定**：`now >= firstEffectiveAt`（恰好到点也算，即使一场都没被领取）后，
+   调整 / 取消一律 `409 SCHEDULE_LOCKED`；已取消的调整返回 `409 CANCELLED`。已经到点的场次
+   永远按原计划处理，无法撤回。
+4. **每场都是独立通知**：按各自生效时刻划定订阅可见范围、独立 `ack`、独立计算保留期
+   （`effectiveAt + retentionMs`），过期未确认照常登记为缺口（`sch_xxx#occ-k`）。
+5. **与单条通知按 `(effectiveAt, seq)` 合并排序**：所有场次沿用所属预约的受理序号 `seq`，
+   因此同刻仍按原发布受理顺序排列；调整首场 / 间隔后该规则不变。
+6. **不预展开**：创建时 `messages` 表没有任何场次行；首次领取到点后，代理用一条递归 CTE
+   集合式地只物化“已到点”的场次（确定性主键 `sch_<id>#occ-<k>`，幂等）。所以限量领取
+   绝不会先展开全部未过期场次，停机跨过任意多个生效点重启后也能续领。
+
+### 4.8 TypeScript 客户端
 
 ## 5. 排序与开通边界的精确定义
 
@@ -325,6 +396,8 @@ while (true) {
    到点后投递。
 4. **改期**只改 `effectiveAt`，`seq` 永远保留“原发布受理顺序”，
    因此改到同一时刻的多条通知仍按最初发布顺序排列。
+5. **等间隔预约的场次**在物化时沿用所属预约的 `seq`（不新占受理序号），因此同刻的
+   场次与单条通知仍按最初的发布受理顺序排列；调整首场 / 间隔只改生效时刻，`seq` 不变。
 
 测试 `test/broker.test.ts` 的「投递按生效时刻排序…」用 `FakeClock` 对上述每一种情形
 做了确定性断言。
@@ -336,10 +409,17 @@ while (true) {
 ### 6.1 存储模型（SQLite，`data/broker.db`）
 
 - `meta(key,value)`：全局 `accept_seq` 计数器、种子标记。
-- `messages`：通知主表，`seq UNIQUE`，索引 `(effective_at, seq)` 支撑投递排序。
+- `messages`：通知主表，索引 `(effective_at, seq)` 支撑投递排序。等间隔预约物化出的场次
+  也落在本表（`series_id` / `occurrence_index` 标注归属），并共用所属预约的 `seq`，
+  因此 `seq` 为非唯一索引；独立通知的 `seq` 仍各自唯一。
+- `schedules`：等间隔预约主表，一行代表有限个等间隔场次（首场、间隔、总次数、保留期、
+  状态）；`idx_schedules_status_first` 支撑到点物化扫描。
 - `subscriptions`：订阅与边界键。
 - `acks(sub_id, msg_id, acked_at)`：联合主键，确认幂等。
 - `gap_reports(sub_id, msg_id, reported_at)`：联合主键，缺口只报告一次。
+
+旧库（`messages.seq` 带 UNIQUE、无系列列）在首次打开时自动迁移：单事务内重建表结构、
+保留全部数据并补齐索引。
 
 连接启用 `journal_mode=WAL`、`synchronous=NORMAL`、`busy_timeout=5000`、外键；
 每个受理事务 `BEGIN IMMEDIATE` + 提交。Node 的 `node:sqlite` 为同步 API，
@@ -352,6 +432,9 @@ while (true) {
 - 控制台用同一订阅 ID 调用开通接口 → 取回原边界；`claim` 自动返回所有未确认且仍在保留期内的通知。
 - 停机期间到点的预约**不需要任何补偿扫描**：重启后首次 `claim` 的 SQL 用
   `effective_at <= now AND effective_at + retention_ms > now` 即时判定。
+- 等间隔预约同样无补偿扫描：重启后首次 `claim` 在同一事务内用递归 CTE 把所有
+  `effectiveAt <= now` 的场次幂等物化（确定性主键 `sch_<id>#occ-<k>`），随后进入与单条
+  通知完全相同的领取 / 缺口路径。
 
 ### 6.3 为什么前台开销不随到点积压增长
 
@@ -360,14 +443,19 @@ while (true) {
 - 发布（立即）：时钟采样 → 事务内 `UPDATE meta` 取序号 + `INSERT messages` → 提交，
   复杂度 O(索引插入)，与表中到点积压条数无关。
 - 开通订阅：按 ID 查一次 + 取序号 + 插入一行，同样 O(1) 量级。
-- 领取：一条带索引范围与 `LIMIT` 的有序查询（+ 一条集合式缺口 `INSERT…SELECT`），
-  返回量受 `limit` 与实际缺口数约束；缺口登记是单条集合 SQL，800 条实测约 3ms。
+- 创建 / 调整 / 取消等间隔预约：只读写 `schedules` 单行，**与 `count`（场次数）无关**，
+  不预展开任何场次。
+- 领取：先一条递归 CTE 集合式物化“本次新到点”的场次（带 `LIMIT` 硬上界、幂等），
+  再一条带索引范围与 `LIMIT` 的有序查询（+ 一条集合式缺口 `INSERT…SELECT`）；
+  返回量受 `limit` 与实际缺口数约束，首批限量领取不会展开全部未过期场次。
+  缺口登记是单条集合 SQL，800 条实测约 3ms。
 
-性能测试（`EB_PERF_N=3000`，可 `EB_PERF_N=20000 npm test` 加压）实测（本机）：
+性能测试（`EB_PERF_N=3000`、`EB_SERIES_N=2000`，可按需加压）实测（本机）：
 
 ```
 [perf-backlog] N=3000 造数=244ms 重启打开=0.8ms claim5=1.93ms
                发布 max/avg=1.02/0.13ms 开通 max/avg=0.07/0.04ms
+[series-perf] N=2000 创建≈0.06ms 调整≈0.03ms 取消≈0.06ms 重启打开≈1.4ms 首批claim5≈5.5ms
 [gap-scale] N=800 缺口登记+领取耗时=4.1ms
 ```
 
@@ -386,20 +474,21 @@ while (true) {
 ## 7. 测试
 
 ```bash
-npm test                 # 17 个测试，spec 可读输出，本机约 6 秒
+npm test                 # 26 个测试，spec 可读输出，本机约 10 秒
 npm run typecheck        # 可选：TypeScript 严格类型检查（需先 npm install devDeps）
 ```
 
 | 文件 | 数量 | 覆盖 |
 | --- | --- | --- |
-| `test/broker.test.ts` | 10 | 时钟与立即生效、未来时间校验、`(effectiveAt,seq)` 排序与边界四种情形、取消/改期锁定与目标校验、领取/确认/幂等/隔离/续领、保留期与缺口优先/一次报告、重启持久与序号连续、缺口重启保留、3000 条积压性能、800 条缺口集合处理 |
-| `test/http.test.ts` | 7 | 真实 CLI 子进程黑盒：基础端点、完整链路、错误码映射、真实时钟锁定（250ms 延迟 + 等待）、HTTP 短保留缺口（700ms + 等待）、8 控制台 × 40 条并发且顺序等于受理顺序、真实杀进程后同库重启续领与停机预约投递 |
+| `test/broker.test.ts` | 17 | 时钟与立即生效、未来时间校验、`(effectiveAt,seq)` 排序与边界四种情形、取消/改期锁定与目标校验、领取/确认/幂等/隔离/续领、保留期与缺口优先/一次报告、重启持久与序号连续、缺口重启保留、3000 条积压性能、800 条缺口集合处理；等间隔预约的创建校验与不预展开、逐场投递/独立确认/保留期缺口、与单条通知同序合并（含调整后）、调整/取消/到点锁定、订阅边界与隔离、同库重启续领、2000 场次前台性能 |
+| `test/http.test.ts` | 9 | 真实 CLI 子进程黑盒：基础端点、完整链路、错误码映射、真实时钟锁定（250ms 延迟 + 等待）、HTTP 短保留缺口（700ms + 等待）、8 控制台 × 40 条并发且顺序等于受理顺序、真实杀进程后同库重启续领与停机预约投递；等间隔预约 HTTP 全链路（校验/调整/锁定错误码/逐场确认）、真实进程重启跨越多生效点后续领 |
 
 测试使用 `os.tmpdir()` 下的独立临时 SQLite 文件与随机端口，结束自动清理；
 HTTP 测试通过 `test/helpers.ts` 拉起 `node src/cli.ts --port 0` 并解析
-`BROKER_READY` 行获得实际端口。可用环境变量 `EB_PERF_N` / `EB_GAP_N` 调整压测规模。
+`BROKER_READY` 行获得实际端口。可用环境变量 `EB_PERF_N` / `EB_GAP_N` / `EB_SERIES_N`
+调整压测规模。
 
-最近一次完整运行结果：**tests 17 / pass 17 / fail 0，duration ≈ 5.7s**（含约 2.6s 真实时钟等待）。
+最近一次完整运行结果：**tests 26 / pass 26 / fail 0，duration ≈ 10s**（含约 2.6s 真实时钟等待）。
 
 ---
 
@@ -419,8 +508,8 @@ HTTP 测试通过 `test/helpers.ts` 拉起 `node src/cli.ts --port 0` 并解析
 ├── src/
 │   ├── clock.ts              # BrokerClock / SystemClock / FakeClock（代理时钟）
 │   ├── types.ts              # 领域类型、请求类型、BrokerError 错误码
-│   ├── storage.ts            # node:sqlite 连接、schema、WAL、事务封装、行映射
-│   ├── broker.ts             # 核心规则：发布/改期/取消/订阅/claim/ack/缺口/统计
+│   ├── storage.ts            # node:sqlite 连接、schema/旧库迁移、WAL、事务封装、行映射
+│   ├── broker.ts             # 核心规则：发布/改期/取消/等间隔预约/订阅/claim/ack/缺口/统计
 │   ├── http.ts               # node:http 路由、JSON 编解码、错误映射、CORS
 │   ├── client.ts             # BrokerClient（fetch），示例与测试共用
 │   ├── cli.ts                # 启动入口：参数/环境变量、信号优雅停机、BROKER_READY

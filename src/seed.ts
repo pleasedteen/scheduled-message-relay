@@ -27,10 +27,23 @@ interface SeedNotification {
   payload?: unknown;
 }
 
+interface SeedSchedule {
+  category?: string;
+  title: string;
+  body?: string;
+  delayMs?: number;
+  effectiveAt?: number;
+  intervalMs: number;
+  count: number;
+  retentionMs?: number;
+  payload?: unknown;
+}
+
 interface SeedFile {
   defaultRetentionMs?: number;
   subscription?: { id?: string; name?: string };
   notifications: SeedNotification[];
+  schedules?: SeedSchedule[];
 }
 
 function parseArgs(argv: string[]): { db?: string; reset: boolean; force: boolean } {
@@ -105,8 +118,32 @@ function main(): void {
       .prepare(`UPDATE meta SET value = '1' WHERE key = 'seeded'`)
       .run();
 
+    // 等间隔预约：只写 schedules 一行，场次在控制台领取时才懒物化。
+    let scheduleCount = 0;
+    for (const s of seedFile.schedules ?? []) {
+      scheduleCount += 1;
+      const schedule = broker.createSchedule({
+        category: s.category ?? 'general',
+        title: s.title,
+        body: s.body,
+        payload: s.payload,
+        delayMs: s.delayMs,
+        effectiveAt: s.effectiveAt,
+        intervalMs: s.intervalMs,
+        count: s.count,
+        retentionMs: s.retentionMs,
+      });
+      process.stdout.write(
+        `[seed] SCH 首场+${String(schedule.firstEffectiveAt - now).padStart(6)}ms ` +
+          `间隔=${String(schedule.intervalMs).padStart(6)}ms 场次=${String(schedule.totalCount).padStart(3)} ` +
+          `seq=${String(schedule.seq).padStart(3)} ${schedule.id}  ${schedule.title}\n`,
+      );
+    }
+
     process.stdout.write('------------------------------------------------------------\n');
-    process.stdout.write(`[seed] 完成：${seedFile.notifications.length} 条通知已持久化到 ${dbPath}\n`);
+    process.stdout.write(
+      `[seed] 完成：${seedFile.notifications.length} 条通知、${scheduleCount} 条等间隔预约已持久化到 ${dbPath}\n`,
+    );
     process.stdout.write('[seed] 下一步：\n');
     process.stdout.write('       npm start              # 启动代理（默认 127.0.0.1:8787）\n');
     process.stdout.write('       npm run demo:console   # 启动示例控制台领取并逐条确认\n');

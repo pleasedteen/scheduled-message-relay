@@ -20,27 +20,36 @@ import type { StatementSync } from 'node:sqlite';
 import {
   Store,
   mapMessageRow,
+  mapScheduleRow,
   mapSubscriptionRow,
   toGapItem,
   toGapRecord,
   type MessageRow,
+  type ScheduleRow,
   type SubscriptionRow,
 } from './storage.ts';
 import { SystemClock, type BrokerClock } from './clock.ts';
 import {
   BrokerError,
   type AckResult,
+  type AdjustScheduleInput,
   type ClaimResult,
+  type CreateScheduleInput,
   type EnsureSubscriptionInput,
   type GapRecord,
   type MessageRecord,
   type PublishInput,
   type RescheduleInput,
+  type ScheduleRecord,
   type SubscriptionRecord,
   type SubscriptionStats,
 } from './types.ts';
 
 export const DEFAULT_RETENTION_MS = 24 * 60 * 60 * 1000; // 24 小时
+
+/** 等间隔预约的场次上限与单次领取懒物化上限（防止异常输入构造超大系列）。 */
+export const MAX_SCHEDULE_COUNT = 50_000;
+const MAX_MATERIALIZE_PER_CLAIM = 10_000;
 
 const SUB_ID_PATTERN = /^[A-Za-z0-9_.-]{1,128}$/;
 
@@ -117,6 +126,48 @@ function validateSubscriptionId(id: string): string {
   return id;
 }
 
+/** 校验等间隔预约的间隔与场次数。 */
+function resolveIntervalAndCount(input: { intervalMs?: number; count?: number }): {
+  intervalMs: number;
+  count: number;
+} {
+  const interval = Number(input.intervalMs);
+  if (!Number.isFinite(interval) || interval <= 0) {
+    throw new BrokerError('VALIDATION', 'intervalMs 必须是正的有限毫秒数');
+  }
+  const count = Number(input.count);
+  if (!Number.isInteger(count) || count < 1 || count > MAX_SCHEDULE_COUNT) {
+    throw new BrokerError('VALIDATION', `count 必须是 1–${MAX_SCHEDULE_COUNT} 的整数`);
+  }
+  return { intervalMs: Math.floor(interval), count };
+}
+
+/**
+ * 解析等间隔预约首场时刻：必须明确给出一个严格未来时刻
+ * （语义上预约系列不存在“立即”首场）。
+ */
+function resolveScheduleFirstAt(input: { effectiveAt?: number; delayMs?: number }, now: number): number {
+  const hasAbsolute = input.effectiveAt !== undefined && input.effectiveAt !== null;
+  const hasDelay = input.delayMs !== undefined && input.delayMs !== null;
+  if (hasAbsolute === hasDelay) {
+    throw new BrokerError('VALIDATION', '等间隔预约必须且只能提供 effectiveAt 或 delayMs 之一来指定首场');
+  }
+  let firstAt: number;
+  if (hasAbsolute) {
+    firstAt = Number(input.effectiveAt);
+    if (!Number.isFinite(firstAt)) throw new BrokerError('VALIDATION', 'effectiveAt 必须是 epoch 毫秒数');
+  } else {
+    const d = Number(input.delayMs);
+    if (!Number.isFinite(d) || d <= 0) throw new BrokerError('VALIDATION', 'delayMs 必须是正的有限毫秒数');
+    firstAt = now + Math.floor(d);
+  }
+  firstAt = Math.floor(firstAt);
+  if (!(firstAt > now)) {
+    throw new BrokerError('PAST_TIME', `首场生效时刻 ${firstAt} 必须严格晚于代理当前时刻 ${now}`);
+  }
+  return firstAt;
+}
+
 interface Statements {
   seqInc: StatementSync;
   seqGet: StatementSync;
@@ -124,6 +175,13 @@ interface Statements {
   getMessage: StatementSync;
   rescheduleMessage: StatementSync;
   cancelMessage: StatementSync;
+  insertSchedule: StatementSync;
+  getSchedule: StatementSync;
+  listSchedules: StatementSync;
+  adjustSchedule: StatementSync;
+  cancelSchedule: StatementSync;
+  completeDueSchedules: StatementSync;
+  materializeDueOccurrences: StatementSync;
   insertSubscription: StatementSync;
   getSubscription: StatementSync;
   listSubscriptions: StatementSync;
@@ -140,6 +198,8 @@ interface Statements {
   countSubscriptions: StatementSync;
   countAcks: StatementSync;
   countGapReports: StatementSync;
+  countSchedules: StatementSync;
+  countActiveSchedules: StatementSync;
 }
 
 export interface BrokerOptions {
@@ -155,6 +215,8 @@ export interface BrokerOverview {
   defaultRetentionMs: number;
   messages: number;
   activeMessages: number;
+  schedules: number;
+  activeSchedules: number;
   subscriptions: number;
   acks: number;
   gaps: number;
@@ -249,6 +311,12 @@ export class Broker {
     return this.store.tx(() => {
       const row = this.st.getMessage.get(id) as MessageRow | undefined;
       if (!row) throw new BrokerError('NOT_FOUND', `通知不存在: ${id}`, 404);
+      if (row.series_id !== null) {
+        throw new BrokerError(
+          'VALIDATION',
+          `通知 ${id} 是等间隔预约 ${row.series_id} 的场次，不能单独改期，请调整所属预约`,
+        );
+      }
       if (row.status === 'cancelled') {
         throw new BrokerError('CANCELLED', `通知 ${id} 已取消，不能改期`, 409);
       }
@@ -272,6 +340,12 @@ export class Broker {
     return this.store.tx(() => {
       const row = this.st.getMessage.get(id) as MessageRow | undefined;
       if (!row) throw new BrokerError('NOT_FOUND', `通知不存在: ${id}`, 404);
+      if (row.series_id !== null) {
+        throw new BrokerError(
+          'VALIDATION',
+          `通知 ${id} 是等间隔预约 ${row.series_id} 的场次，不能单独取消，请取消所属预约`,
+        );
+      }
       // 重复取消幂等：已经是 cancelled 直接返回现状。
       if (row.status === 'cancelled') {
         return mapMessageRow(row);
@@ -286,6 +360,147 @@ export class Broker {
       }
       this.st.cancelMessage.run(now, now, id);
       return mapMessageRow(this.requireMessageRow(id));
+    });
+  }
+
+  // ------------------------------------------------- 等间隔预约（有限场次系列）
+
+  /**
+   * 创建等间隔预约：有限个等间隔场次，首场必须严格晚于代理当前时刻。
+   * 只持久化一行 schedules（不展开任何场次）；场次在领取时才懒物化。
+   */
+  createSchedule(input: CreateScheduleInput): ScheduleRecord {
+    if (!input || typeof input.title !== 'string' || input.title.trim() === '') {
+      throw new BrokerError('VALIDATION', 'title 不能为空');
+    }
+    const title = input.title.trim().slice(0, 500);
+    const body = typeof input.body === 'string' ? input.body.slice(0, 20_000) : '';
+    const category =
+      typeof input.category === 'string' && input.category.trim() !== ''
+        ? input.category.trim().slice(0, 128)
+        : 'general';
+    const retentionMs = resolveRetention(input.retentionMs, this.defaultRetentionMs);
+    const { intervalMs, count } = resolveIntervalAndCount(input);
+
+    const acceptedAt = this.clock.now();
+    const firstAt = resolveScheduleFirstAt(input, acceptedAt);
+    const id = `sch_${randomUUID()}`;
+    const payloadJson = JSON.stringify(input.payload ?? null);
+
+    return this.store.tx(() => {
+      const seq = this.allocateAcceptSeq();
+      this.st.insertSchedule.run(
+        id, seq, category, title, body, payloadJson,
+        acceptedAt, firstAt, intervalMs, count, retentionMs,
+        'active', null, 0, acceptedAt,
+      );
+      return this.requireScheduleRecord(id);
+    });
+  }
+
+  getSchedule(id: string): ScheduleRecord | null {
+    const row = this.st.getSchedule.get(id) as ScheduleRow | undefined;
+    return row ? mapScheduleRow(row, this.clock.now()) : null;
+  }
+
+  requireSchedule(id: string): ScheduleRecord {
+    const schedule = this.getSchedule(id);
+    if (!schedule) throw new BrokerError('NOT_FOUND', `等间隔预约不存在: ${id}`, 404);
+    return schedule;
+  }
+
+  listSchedules(filter: { status?: string; limit?: number } = {}): ScheduleRecord[] {
+    const limit = clampLimit(filter.limit, 100, 1000);
+    const now = this.clock.now();
+    let rows: ScheduleRow[];
+    if (filter.status === 'active' || filter.status === 'cancelled' || filter.status === 'completed') {
+      rows = this.store.db
+        .prepare(`SELECT * FROM schedules WHERE status = ? ORDER BY seq DESC LIMIT ?`)
+        .all(filter.status, limit) as unknown as ScheduleRow[];
+    } else {
+      rows = this.store.db
+        .prepare(`SELECT * FROM schedules ORDER BY seq DESC LIMIT ?`)
+        .all(limit) as unknown as ScheduleRow[];
+    }
+    return rows.map((row) => mapScheduleRow(row, now));
+  }
+
+  /**
+   * 调整尚未到点的预约：只改首场与间隔，剩余次数照旧（total_count 不变）。
+   * 首场已经到点（即使一场都还没被领取）即锁定，拒绝调整。
+   */
+  adjustSchedule(id: string, input: AdjustScheduleInput): ScheduleRecord {
+    const now = this.clock.now();
+    return this.store.tx(() => {
+      const row = this.st.getSchedule.get(id) as ScheduleRow | undefined;
+      if (!row) throw new BrokerError('NOT_FOUND', `等间隔预约不存在: ${id}`, 404);
+      if (row.status === 'cancelled') {
+        throw new BrokerError('CANCELLED', `预约 ${id} 已取消，不能调整`, 409);
+      }
+      if (row.status === 'completed') {
+        throw new BrokerError('SCHEDULE_LOCKED', `预约 ${id} 的全部场次已到点，不能调整`, 409);
+      }
+      const currentFirst = Number(row.first_effective_at);
+      // 锁定只看时钟：首场到点（now >= firstEffectiveAt）即不可调整，与是否领取无关。
+      if (!(now < currentFirst)) {
+        throw new BrokerError(
+          'SCHEDULE_LOCKED',
+          `预约首场已到点（首场时刻 ${currentFirst}，代理当前 ${now}），到点后不可调整`,
+          409,
+        );
+      }
+
+      const hasAbsolute = input.effectiveAt !== undefined && input.effectiveAt !== null;
+      const hasDelay = input.delayMs !== undefined && input.delayMs !== null;
+      if (hasAbsolute && hasDelay) {
+        throw new BrokerError('VALIDATION', 'effectiveAt 与 delayMs 不能同时提供');
+      }
+      const hasNewFirst = hasAbsolute || hasDelay;
+      const hasNewInterval = input.intervalMs !== undefined && input.intervalMs !== null;
+      if (!hasNewFirst && !hasNewInterval) {
+        throw new BrokerError('VALIDATION', '调整至少需要提供新的首场时间或新的 intervalMs');
+      }
+
+      const newFirst = hasNewFirst ? resolveScheduleFirstAt(input, now) : currentFirst;
+      let newInterval = Number(row.interval_ms);
+      if (hasNewInterval) {
+        const n = Number(input.intervalMs);
+        if (!Number.isFinite(n) || n <= 0) {
+          throw new BrokerError('VALIDATION', 'intervalMs 必须是正的有限毫秒数');
+        }
+        newInterval = Math.floor(n);
+      }
+      this.st.adjustSchedule.run(newFirst, newInterval, now, id);
+      return this.requireScheduleRecord(id);
+    });
+  }
+
+  /**
+   * 取消尚未到点的预约：首场到点后不可取消，已到点的场次按原计划继续处理。
+   * 重复取消幂等。
+   */
+  cancelSchedule(id: string): ScheduleRecord {
+    const now = this.clock.now();
+    return this.store.tx(() => {
+      const row = this.st.getSchedule.get(id) as ScheduleRow | undefined;
+      if (!row) throw new BrokerError('NOT_FOUND', `等间隔预约不存在: ${id}`, 404);
+      // 重复取消幂等；已全部到点（completed）则与 active 到点一样锁定。
+      if (row.status === 'cancelled') {
+        return mapScheduleRow(row, now);
+      }
+      if (row.status === 'completed') {
+        throw new BrokerError('SCHEDULE_LOCKED', `预约 ${id} 的全部场次已到点，不能取消`, 409);
+      }
+      const currentFirst = Number(row.first_effective_at);
+      if (!(now < currentFirst)) {
+        throw new BrokerError(
+          'SCHEDULE_LOCKED',
+          `预约首场已到点（首场时刻 ${currentFirst}，代理当前 ${now}），到点后不可取消`,
+          409,
+        );
+      }
+      this.st.cancelSchedule.run(now, now, id);
+      return this.requireScheduleRecord(id);
     });
   }
 
@@ -370,6 +585,11 @@ export class Broker {
       const boundaryAt = Number(subRow.boundary_at);
       const boundarySeq = Number(subRow.boundary_seq);
 
+      // 第零步：把所有“已到点”的等间隔预约场次懒物化为普通通知（集合式、幂等）。
+      // 不物化未来场次，因此首批限量领取绝不会展开全部未过期场次；
+      // 创建 / 调整 / 取消 / 重启都不做任何逐条展开，开销与场次数无关。
+      this.materializeDueOccurrences(claimedAt);
+
       // 第一步：报告缺口。先选出本次所有“已过期且未确认、尚未上报”的可见通知，
       // 再集合式登记 gap_reports（同一事务、IMMEDIATE 锁，快照一致）。
       const gapCandidateRows = this.st.selectGapCandidates.all(
@@ -428,6 +648,8 @@ export class Broker {
       defaultRetentionMs: this.defaultRetentionMs,
       messages: Number((this.st.countMessages.get() as { n: number | bigint }).n),
       activeMessages: Number((this.st.countActiveMessages.get() as { n: number | bigint }).n),
+      schedules: Number((this.st.countSchedules.get() as { n: number | bigint }).n),
+      activeSchedules: Number((this.st.countActiveSchedules.get() as { n: number | bigint }).n),
       subscriptions: Number((this.st.countSubscriptions.get() as { n: number | bigint }).n),
       acks: Number((this.st.countAcks.get() as { n: number | bigint }).n),
       gaps: Number((this.st.countGapReports.get() as { n: number | bigint }).n),
@@ -446,6 +668,26 @@ export class Broker {
     const row = this.st.getMessage.get(id) as MessageRow | undefined;
     if (!row) throw new BrokerError('NOT_FOUND', `通知不存在: ${id}`, 404);
     return row;
+  }
+
+  private requireScheduleRecord(id: string): ScheduleRecord {
+    const row = this.st.getSchedule.get(id) as ScheduleRow | undefined;
+    if (!row) throw new BrokerError('NOT_FOUND', `等间隔预约不存在: ${id}`, 404);
+    return mapScheduleRow(row, this.clock.now());
+  }
+
+  /**
+   * 懒物化：用递归 CTE 为每个 active 预约生成所有“生效时刻 <= now”的场次，
+   * 以确定性 ID（schedule.id#occ-k）INSERT OR IGNORE 进 messages。
+   *  - 只写到点场次，不触碰未来场次；
+   *  - 幂等：重启 / 多次领取不会重复插入；
+   *  - 单条集合 SQL，前台开销只与“本次新到点的场次数”有关，不随总场次增长；
+   *  - 场次沿用预约 seq，同刻与单条通知按原发布受理顺序合并排序。
+   * 物化后把全部场次都已到点的预约标记为 completed。
+   */
+  private materializeDueOccurrences(now: number): void {
+    this.st.materializeDueOccurrences.run(now, MAX_MATERIALIZE_PER_CLAIM);
+    this.st.completeDueSchedules.run(now);
   }
 
   private prepareStatements(): Statements {
@@ -470,6 +712,62 @@ export class Broker {
       `),
       cancelMessage: db.prepare(`
         UPDATE messages SET status = 'cancelled', cancelled_at = ?, updated_at = ? WHERE id = ?
+      `),
+
+      insertSchedule: db.prepare(`
+        INSERT INTO schedules (
+          id, seq, category, title, body, payload_json, accepted_at,
+          first_effective_at, interval_ms, total_count, retention_ms,
+          status, cancelled_at, adjust_count, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `),
+      getSchedule: db.prepare(`SELECT * FROM schedules WHERE id = ?`),
+      listSchedules: db.prepare(`SELECT * FROM schedules ORDER BY seq DESC`),
+      adjustSchedule: db.prepare(`
+        UPDATE schedules
+        SET first_effective_at = ?, interval_ms = ?, adjust_count = adjust_count + 1, updated_at = ?
+        WHERE id = ?
+      `),
+      cancelSchedule: db.prepare(`
+        UPDATE schedules SET status = 'cancelled', cancelled_at = ?, updated_at = ? WHERE id = ?
+      `),
+      // 全部场次都已到点（最后一场 first + (total-1)*interval <= now）的 active 预约收尾为 completed。
+      completeDueSchedules: db.prepare(`
+        UPDATE schedules
+        SET status = 'completed'
+        WHERE status = 'active'
+          AND first_effective_at + (total_count - 1) * interval_ms <= ?
+      `),
+      // 懒物化到点场次：递归 CTE 展开每个 active 预约的等间隔序列，仅取 eff <= now 的场次。
+      // 确定性主键保证幂等；LIMIT 给单次领取的展开量设硬上界。
+      materializeDueOccurrences: db.prepare(`
+        INSERT OR IGNORE INTO messages (
+          id, seq, kind, category, title, body, payload_json, accepted_at,
+          effective_at, retention_ms, status, cancelled_at, reschedule_count,
+          updated_at, series_id, occurrence_index
+        )
+        WITH RECURSIVE occ(series_id, idx, eff) AS (
+          SELECT s.id, 0, s.first_effective_at
+          FROM schedules s
+          WHERE s.status = 'active'
+          UNION ALL
+          SELECT o.series_id, o.idx + 1, o.eff + s.interval_ms
+          FROM occ o
+          JOIN schedules s ON s.id = o.series_id
+          WHERE o.idx + 1 < s.total_count
+        )
+        SELECT
+          s.id || '#occ-' || o.idx,
+          s.seq,
+          'scheduled',
+          s.category, s.title, s.body, s.payload_json, s.accepted_at,
+          o.eff, s.retention_ms, 'active', NULL, 0,
+          o.eff, s.id, o.idx
+        FROM occ o
+        JOIN schedules s ON s.id = o.series_id
+        WHERE o.eff <= ?
+        ORDER BY o.eff ASC, s.seq ASC
+        LIMIT ?
       `),
 
       insertSubscription: db.prepare(`
@@ -547,6 +845,8 @@ export class Broker {
 
       countMessages: db.prepare(`SELECT COUNT(*) AS n FROM messages`),
       countActiveMessages: db.prepare(`SELECT COUNT(*) AS n FROM messages WHERE status = 'active'`),
+      countSchedules: db.prepare(`SELECT COUNT(*) AS n FROM schedules`),
+      countActiveSchedules: db.prepare(`SELECT COUNT(*) AS n FROM schedules WHERE status = 'active'`),
       countSubscriptions: db.prepare(`SELECT COUNT(*) AS n FROM subscriptions`),
       countAcks: db.prepare(`SELECT COUNT(*) AS n FROM acks`),
       countGapReports: db.prepare(`SELECT COUNT(*) AS n FROM gap_reports`),

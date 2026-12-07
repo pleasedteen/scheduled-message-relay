@@ -302,3 +302,181 @@ test('真实进程重启：边界/数据/确认持久，续领未确认通知并
     await srv2.stop();
   }
 });
+
+test('等间隔预约 HTTP：创建/调整/取消/锁定错误码，场次按序领取并逐条确认', { timeout: 15_000 }, async () => {
+  await client.ensureSubscription({ id: 'series-console' });
+
+  // 参数校验：首场必须给且在未来，间隔 / 次数合法。
+  await assert.rejects(
+    client.createSchedule({ title: 'bad', intervalMs: 100, count: 3 } as never),
+    (err: unknown) => {
+      expectHttpError(err, 400, 'VALIDATION');
+      return true;
+    },
+  );
+  await assert.rejects(
+    client.createSchedule({ title: 'bad', delayMs: 100, intervalMs: 0, count: 3 }),
+    (err: unknown) => {
+      expectHttpError(err, 400, 'VALIDATION');
+      return true;
+    },
+  );
+  await assert.rejects(
+    client.createSchedule({ title: 'bad', delayMs: 100, intervalMs: 100, count: 0 }),
+    (err: unknown) => {
+      expectHttpError(err, 400, 'VALIDATION');
+      return true;
+    },
+  );
+  await assert.rejects(
+    client.createSchedule({ title: 'past', effectiveAt: Date.now() - 1000, intervalMs: 100, count: 3 }),
+    (err: unknown) => {
+      expectHttpError(err, 400, 'PAST_TIME');
+      return true;
+    },
+  );
+
+  // 三场，间隔 300ms；调整为间隔 250ms 后首场仍在 ~400ms 后，三场 ~900ms 内全部到点。
+  const sch = await client.createSchedule({
+    title: 'HTTP 周期校准',
+    category: 'device-calibration',
+    delayMs: 400,
+    intervalMs: 300,
+    count: 3,
+    payload: { deviceId: 'PJ-HTTP' },
+  });
+  assert.equal(sch.status, 'active');
+  assert.equal(sch.totalCount, 3);
+  assert.equal(sch.remainingCount, 3);
+  assert.equal(sch.materializedCount, 0);
+  assert.ok(sch.nextDueAt !== null && sch.nextDueAt > Date.now());
+
+  // 详情与列表可读。
+  const fetched = await client.getSchedule(sch.id);
+  assert.equal(fetched.id, sch.id);
+  const listed = await client.listSchedules({ status: 'active' });
+  assert.ok(listed.items.some((s) => s.id === sch.id));
+
+  // 未到点调整间隔（首场不变，剩余次数照旧）。
+  const adjusted = await client.adjustSchedule(sch.id, { intervalMs: 250 });
+  assert.equal(adjusted.intervalMs, 250);
+  assert.equal(adjusted.totalCount, 3);
+  assert.equal(adjusted.adjustCount, 1);
+  const firstDueAt = adjusted.nextDueAt!;
+
+  // 不存在的预约 → 404。
+  await assert.rejects(client.getSchedule('sch_nope'), (err: unknown) => {
+    expectHttpError(err, 404, 'NOT_FOUND');
+    return true;
+  });
+
+  // 显式等待首场跨过生效点，先验证到点即锁定（与是否领取无关）。
+  while (Date.now() < firstDueAt + 50) await sleep(20);
+  await assert.rejects(client.adjustSchedule(sch.id, { intervalMs: 1 }), (err: unknown) => {
+    expectHttpError(err, 409, 'SCHEDULE_LOCKED');
+    return true;
+  });
+  await assert.rejects(client.cancelSchedule(sch.id), (err: unknown) => {
+    expectHttpError(err, 409, 'SCHEDULE_LOCKED');
+    return true;
+  });
+  // 等待三场全部到点，按序领取并逐条确认（停机/轮询语义一致）。
+  const occurrenceIds: string[] = [];
+  const deadline = Date.now() + 8000;
+  while (occurrenceIds.length < 3 && Date.now() < deadline) {
+    const r = await client.claim('series-console', 20);
+    for (const m of r.messages) {
+      if (m.seriesId === sch.id && !occurrenceIds.includes(m.id)) {
+        occurrenceIds.push(m.id);
+        await client.ack('series-console', m.id);
+      }
+    }
+    if (occurrenceIds.length < 3) await sleep(100);
+  }
+  assert.equal(occurrenceIds.length, 3, '应收齐三个场次');
+
+  // 场次 id 为确定性的 scheduleId#occ-k。
+  assert.deepEqual(occurrenceIds, [
+    `${sch.id}#occ-0`,
+    `${sch.id}#occ-1`,
+    `${sch.id}#occ-2`,
+  ]);
+
+  // 全部场次到点（completed）后取消仍被锁定，不会被当成幂等取消。
+  const finished = await client.getSchedule(sch.id);
+  assert.equal(finished.status, 'completed');
+  await assert.rejects(client.cancelSchedule(sch.id), (err: unknown) => {
+    expectHttpError(err, 409, 'SCHEDULE_LOCKED');
+    return true;
+  });
+
+  // 全程未到点的预约可全部取消，取消后不会产生场次。
+  const doomed = await client.createSchedule({
+    title: 'HTTP 将取消',
+    delayMs: 60_000,
+    intervalMs: 1000,
+    count: 5,
+  });
+  const cancelled = await client.cancelSchedule(doomed.id);
+  assert.equal(cancelled.status, 'cancelled');
+  const idem = await client.cancelSchedule(doomed.id);
+  assert.equal(idem.status, 'cancelled');
+  await assert.rejects(client.adjustSchedule(doomed.id, { intervalMs: 1 }), (err: unknown) => {
+    expectHttpError(err, 409, 'CANCELLED');
+    return true;
+  });
+});
+
+test('等间隔预约 HTTP：真实进程重启跨越多个生效点，调整与确认持久且可续领', { timeout: 40_000 }, async () => {
+  const dbPath = path.join(dir, 'http-series-restart.db');
+  const srv1 = await startCliServer({ dbPath, retentionMs: 60_000 });
+  const c1 = new BrokerClient(srv1.baseUrl);
+
+  await c1.ensureSubscription({ id: 'series-restart-console' });
+  // 原计划首场 600ms 后、间隔 400ms、共 4 场。
+  const sch = await c1.createSchedule({
+    title: '重启演练校准',
+    category: 'device-calibration',
+    delayMs: 600,
+    intervalMs: 400,
+    count: 4,
+  });
+  // 首场未到点调整：首场 800ms、间隔 500ms → 800/1300/1800/2300。
+  const adjusted = await c1.adjustSchedule(sch.id, { delayMs: 800, intervalMs: 500 });
+  assert.equal(adjusted.firstEffectiveAt > Date.now(), true);
+
+  await srv1.stop();
+  await sleep(200);
+
+  // 停机时间足够长，重启时四个场次全部已到点。
+  await sleep(3000);
+  const srv2 = await startCliServer({ dbPath, retentionMs: 60_000 });
+  const c2 = new BrokerClient(srv2.baseUrl);
+  try {
+    const view = await c2.getSchedule(sch.id);
+    assert.equal(view.intervalMs, 500);
+    assert.equal(view.adjustCount, 1);
+    assert.equal(view.totalCount, 4);
+
+    const resume = await c2.claim('series-restart-console', 50);
+    const occ = resume.messages.filter((m) => m.seriesId === sch.id);
+    assert.deepEqual(occ.map((m) => m.occurrenceIndex), [0, 1, 2, 3]);
+    const effs = occ.map((m) => m.effectiveAt);
+    assert.deepEqual(effs, [effs[0], effs[0] + 500, effs[0] + 1000, effs[0] + 1500]);
+
+    // 重启后逐条确认持久，再领不重复。
+    for (const m of occ) await c2.ack('series-restart-console', m.id);
+    const again = await c2.claim('series-restart-console', 50);
+    assert.ok(!again.messages.some((m) => m.seriesId === sch.id));
+
+    const after = await c2.getSchedule(sch.id);
+    assert.equal(after.status, 'completed');
+    assert.equal(after.remainingCount, 0);
+
+    const overview = (await fetch(`${srv2.baseUrl}/overview`).then((r) => r.json())) as BrokerOverview;
+    assert.ok(overview.schedules >= 1);
+    assert.ok(overview.activeSchedules >= 0);
+  } finally {
+    await srv2.stop();
+  }
+});
